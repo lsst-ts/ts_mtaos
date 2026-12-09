@@ -540,7 +540,7 @@ class TestModel(unittest.IsolatedAsyncioTestCase):
             butler.query_datasets.return_value = [ref]
             butler.get.return_value = {"ELSTART": 60.0, "ELEND": 62.0}
 
-            filter_label, elevation = await self.model.get_image_info("LSSTCam")
+            filter_label, elevation = await self.model.get_image_info()
 
             butler.query_datasets.assert_called_once_with("raw", where="visit=2026111400047")
             butler.get.assert_called_once_with("raw.metadata")
@@ -710,7 +710,7 @@ class TestModel(unittest.IsolatedAsyncioTestCase):
                     timeout=SHORT_WAIT_TIME,
                     poll_interval=0.1,
                 ),
-                self.model.get_image_info("LSSTCam"),
+                self.model.get_image_info(),
                 self.model._poll_butler_outputs(
                     instrument="lsstCam",
                     timeout=SHORT_WAIT_TIME,

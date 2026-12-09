@@ -1374,18 +1374,10 @@ class Model:
 
         return run_pipetask_cmd
 
-    async def get_image_info(
-        self,
-        instrument: str,
-    ) -> tuple[str, float]:
+    async def get_image_info(self) -> tuple[str, float]:
         """Get image metadata from the butler.
 
         Only the header of one raw of the visit is read, not the image.
-
-        Parameters
-        ----------
-        instrument : `str`
-            Name of the instrument.
 
         Returns
         -------
