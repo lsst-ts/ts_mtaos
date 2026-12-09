@@ -1,0 +1,3 @@
+In ``model.py``, updated ``Model.get_image_info`` to read only the header of one raw image and to take the band from its data id, and ``Model.get_correction_gain`` to receive the elevation as an argument.
+In ``mtaos.py``, the closed loop passes to ``Model.get_correction_gain`` the elevation it got from ``Model.get_image_info``.
+The closed loop no longer reads the whole raw image of one detector twice for each image, so the correction is not delayed by the second read.

@@ -1,0 +1,2 @@
+In ``model.py``, added a thread pool with a single worker, ``Model._butler_executor``, to run the butler calls of the OCPS path outside of the event loop: the polling query in ``Model._poll_butler_outputs``, the reads of the zernike tables and of the donut stamps (moved to the new ``Model._read_butler_outputs``), and the raw query and the header read in ``Model.get_image_info``.
+The CSC stays responsive while the outputs of an exposure are read, and the butler is never used by two threads at the same time.
