@@ -20,14 +20,21 @@
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 import asyncio
+import functools
 import os
 import shutil
+import threading
+import time
 import unittest
+from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 import yaml
+from astropy.table import QTable
 
 from lsst.afw.image import VisitInfo
 from lsst.geom import SpherePoint, degrees
@@ -568,6 +575,156 @@ class TestModel(unittest.IsolatedAsyncioTestCase):
                 np.testing.assert_array_equal(gain, np.zeros(self.model.ofc.ofc_data.ndofs))
 
             self.assertEqual(butler.mock_calls, [])
+
+    def _make_outputs_butler(self, table: QTable, delay: float = 0.0) -> tuple[Mock, list, dict]:
+        """Build a mock butler with the outputs of one visit: a zernike table
+        and the intra and extra donut stamps for each corner, plus one raw.
+
+        Parameters
+        ----------
+        table : `astropy.table.QTable`
+            Table returned for every zernike table.
+        delay : `float`, optional
+            Time each butler call takes, in seconds.
+
+        Returns
+        -------
+        butler : `unittest.mock.Mock`
+            The mock butler.
+        refs : `list`
+            References to the zernike tables.
+        usage : `dict`
+            How the butler was used: the names of the threads that called it
+            (``threads``) and the largest number of calls that were running
+            at the same time (``max_active``).
+        """
+        refs = [
+            SimpleNamespace(dataId={"instrument": "LSSTCam", "visit": 2026111400047, "detector": detector})
+            for detector in self.model.EXTRA_DETECTORS
+        ]
+        raw_ref = self._make_raw_ref(band="r")
+        radii = {"donutStampsIntra": 65.0, "donutStampsExtra": 68.0}
+
+        usage: dict = dict(threads=set(), active=0, max_active=0)
+        usage_lock = threading.Lock()
+
+        def track(func: Callable[..., Any]) -> Callable[..., Any]:
+            @functools.wraps(func)
+            def wrapper(*args: Any, **kwargs: Any) -> Any:
+                with usage_lock:
+                    usage["threads"].add(threading.current_thread().name)
+                    usage["active"] += 1
+                    usage["max_active"] = max(usage["max_active"], usage["active"])
+                try:
+                    time.sleep(delay)
+                    return func(*args, **kwargs)
+                finally:
+                    with usage_lock:
+                        usage["active"] -= 1
+
+            return wrapper
+
+        @track
+        def query_datasets(dataset_type: str, **kwargs: Any) -> list:
+            return [raw_ref] if dataset_type == "raw" else refs
+
+        @track
+        def exists(dataset_type: str, **kwargs: Any) -> bool:
+            return dataset_type in radii
+
+        @track
+        def get(dataset: str, **kwargs: Any) -> Any:
+            if dataset == self.model.zernike_table_name:
+                return table
+            if dataset == "raw.metadata":
+                return {"ELSTART": 60.0, "ELEND": 62.0}
+            return SimpleNamespace(metadata={"RADIUS": radii[dataset]})
+
+        butler = Mock()
+        butler.query_datasets.side_effect = query_datasets
+        butler.exists.side_effect = exists
+        butler.get.side_effect = get
+
+        return butler, refs, usage
+
+    async def test_poll_butler_outputs(self) -> None:
+        """The tables and the corner offsets are read in the butler worker
+        thread, and are the same as when read directly."""
+        table = QTable({"label": ["average"]})
+        butler, refs, usage = self._make_outputs_butler(table)
+
+        with (
+            patch.object(self.model, "butler", butler),
+            patch.object(self.model, "num_expected_tables", 4),
+            patch.object(self.model, "num_expected_tables_min", 4),
+            patch.object(self.model, "intra_id", 2026111400047),
+            patch.object(self.model, "extra_id", None),
+        ):
+            wavefront_errors, corner_offsets = await self.model._poll_butler_outputs(
+                instrument="lsstCam",
+                timeout=SHORT_WAIT_TIME,
+                poll_interval=0.1,
+            )
+            poll_threads = set(usage["threads"])
+
+            butler.query_datasets.assert_called_once_with(
+                self.model.zernike_table_name,
+                collections=[self.model.run_name],
+                where="visit in (2026111400047)",
+            )
+
+            # The same offsets, computed here in the main thread.
+            expected_corner_offsets = self.model.get_corner_offsets(refs, butler, self.model.run_name)
+
+        self.assertEqual(len(poll_threads), 1)
+        poll_thread = poll_threads.pop()
+        self.assertTrue(poll_thread.startswith("mtaos_butler"), poll_thread)
+        self.assertNotEqual(poll_thread, threading.current_thread().name)
+
+        self.assertEqual([detector for detector, _ in wavefront_errors], self.model.EXTRA_DETECTORS)
+        for _, wavefront_error in wavefront_errors:
+            self.assertIs(wavefront_error, table)
+
+        self.assertEqual(corner_offsets.shape, (4, 3))
+        np.testing.assert_array_equal(corner_offsets, expected_corner_offsets)
+        # The extra-focal donuts are the largest, so the offsets are negative.
+        expected_offset = -self.model.get_offset_from_radius(68.0)
+        np.testing.assert_allclose(corner_offsets[:, 2], expected_offset)
+
+    async def test_butler_calls_run_one_at_a_time(self) -> None:
+        """Butler calls made at the same time from the event loop run in
+        the single butler worker thread, one after the other."""
+        table = QTable({"label": ["average"]})
+        butler, _, usage = self._make_outputs_butler(table, delay=0.01)
+
+        with (
+            patch.object(self.model, "butler", butler),
+            patch.object(self.model, "num_expected_tables", 4),
+            patch.object(self.model, "num_expected_tables_min", 4),
+            patch.object(self.model, "intra_id", 2026111400047),
+            patch.object(self.model, "extra_id", None),
+        ):
+            results = await asyncio.gather(
+                self.model._poll_butler_outputs(
+                    instrument="lsstCam",
+                    timeout=SHORT_WAIT_TIME,
+                    poll_interval=0.1,
+                ),
+                self.model.get_image_info("LSSTCam"),
+                self.model._poll_butler_outputs(
+                    instrument="lsstCam",
+                    timeout=SHORT_WAIT_TIME,
+                    poll_interval=0.1,
+                ),
+            )
+
+        self.assertEqual(results[1], ("r", 61.0))
+        self.assertEqual(len(results[0][0]), 4)
+        self.assertEqual(len(results[2][0]), 4)
+
+        self.assertEqual(usage["max_active"], 1)
+        self.assertEqual(len(usage["threads"]), 1)
+        self.assertNotIn(threading.current_thread().name, usage["threads"])
 
     def test_generate_wep_configuration(self) -> None:
         wep_configuration = self.model.generate_wep_configuration(

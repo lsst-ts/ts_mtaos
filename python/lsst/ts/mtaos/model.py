@@ -361,6 +361,15 @@ class Model:
             writeable=True,
         )
 
+        # A Butler instance cannot be used by two threads at the same time.
+        # The butler calls of the OCPS path are submitted to this pool, which
+        # has a single worker on purpose: they run one at a time and outside
+        # of the event loop.
+        self._butler_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="mtaos_butler",
+        )
+
         self.camera = LsstCam().getCamera()
 
         # This asyncio.Lock is used to synchronize the initialization of a new
@@ -1391,10 +1400,18 @@ class Model:
             If the visit id is not found in the butler.
         """
         pair_id = self.extra_id if self.extra_id is not None else self.intra_id
-        ref = self.butler.query_datasets("raw", where=f"visit={pair_id}")[0]
+        loop = asyncio.get_running_loop()
+
+        refs = await loop.run_in_executor(
+            self._butler_executor,
+            functools.partial(self.butler.query_datasets, "raw", where=f"visit={pair_id}"),
+        )
+        ref = refs[0]
 
         # Read only the header, not the whole image.
-        metadata = self.butler.get(ref.makeComponentRef("metadata"))
+        metadata = await loop.run_in_executor(
+            self._butler_executor, self.butler.get, ref.makeComponentRef("metadata")
+        )
         elevation = (metadata["ELSTART"] + metadata["ELEND"]) / 2
         filter_label = ref.dataId["band"]
 
@@ -1495,13 +1512,18 @@ class Model:
             f"zernike column: {self.zernike_column_pattern}, "
             f"{self.run_name=} {pair_id=}."
         )
+        loop = asyncio.get_running_loop()
         refs = []
         while elapsed_time < timeout:
             try:
-                refs = self.butler.query_datasets(
-                    self.zernike_table_name,
-                    collections=[self.run_name],
-                    where=f"visit in ({pair_id})",
+                refs = await loop.run_in_executor(
+                    self._butler_executor,
+                    functools.partial(
+                        self.butler.query_datasets,
+                        self.zernike_table_name,
+                        collections=[self.run_name],
+                        where=f"visit in ({pair_id})",
+                    ),
                 )
             except EmptyQueryResultError:
                 self.log.debug(f"Collection '{self.run_name}' not found. Waiting {poll_interval}s.")
@@ -1525,6 +1547,37 @@ class Model:
                 f"Rapid Analysis didn't produce the expected number of tables."
             )
 
+        self.log.debug(f"run_name: {self.run_name}, visit_id: {pair_id} yielded: {refs}")
+
+        return await loop.run_in_executor(
+            self._butler_executor, self._read_butler_outputs, refs, n_tables_min
+        )
+
+    def _read_butler_outputs(self, refs: list, n_tables_min: int) -> tuple[list, list]:
+        """Read the zernike tables and the corner offsets of a visit.
+
+        This method blocks while it reads from the butler, so it is run in
+        the butler executor.
+
+        Parameters
+        ----------
+        refs : `list`
+            References to the zernike tables of the visit.
+        n_tables_min : `int`
+            Minimum number of non-empty tables.
+
+        Returns
+        -------
+        `list`
+            List of wavefront errors from the Butler.
+        `list`
+            List of corner sensor offsets computed from donut radii.
+
+        Raises
+        ------
+        NotEnoughWaveFrontDataError
+            If the number of non-empty tables is below ``n_tables_min``.
+        """
         wavefront_errors = []
         for ref in refs:
             table = self.butler.get(
@@ -1546,8 +1599,6 @@ class Model:
                 f"Found {len(wavefront_errors)} non-empty tables "
                 f"out of {len(refs)} total tables after polling."
             )
-
-        self.log.debug(f"run_name: {self.run_name}, visit_id: {pair_id} yielded: {refs}")
 
         corner_offsets = self.get_corner_offsets(refs, self.butler, self.run_name)
         return wavefront_errors, corner_offsets
