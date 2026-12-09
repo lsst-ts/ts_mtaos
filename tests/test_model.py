@@ -24,7 +24,7 @@ import os
 import shutil
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 import yaml
@@ -508,6 +508,66 @@ class TestModel(unittest.IsolatedAsyncioTestCase):
 
     def test_reject_unreasonable_wfe(self) -> None:
         self.assertEqual(self.model.reject_unreasonable_wfe([]), [])
+
+    def _make_raw_ref(self, band: str) -> MagicMock:
+        """Build a mock of a raw dataset ref.
+
+        The component refs are returned as strings (``raw.<component>``), so
+        the tests can tell which component was read.
+        """
+        ref = MagicMock()
+        ref.dataId.__getitem__.side_effect = {"band": band}.__getitem__
+        ref.makeComponentRef.side_effect = lambda component: f"raw.{component}"
+        return ref
+
+    async def test_get_image_info(self) -> None:
+        """The elevation comes from the header of one raw and the band from
+        its data id. The image itself is not read."""
+        ref = self._make_raw_ref(band="r")
+
+        with (
+            patch.object(self.model, "butler") as butler,
+            patch.object(self.model, "intra_id", 2026111400047),
+            patch.object(self.model, "extra_id", None),
+        ):
+            butler.query_datasets.return_value = [ref]
+            butler.get.return_value = {"ELSTART": 60.0, "ELEND": 62.0}
+
+            filter_label, elevation = await self.model.get_image_info("LSSTCam")
+
+            butler.query_datasets.assert_called_once_with("raw", where="visit=2026111400047")
+            butler.get.assert_called_once_with("raw.metadata")
+
+        self.assertEqual(filter_label, "r")
+        self.assertAlmostEqual(elevation, 61.0)
+
+    async def test_get_correction_gain(self) -> None:
+        """The gain depends on the elevation passed in; nothing is read from
+        the butler."""
+        kp = self.model.ofc.controller.kp.copy()
+        limit_min = self.model.elevation_delta_limit_min
+        limit_max = self.model.elevation_delta_limit_max
+        limit_mid = (limit_min + limit_max) / 2
+        elevation = 60.0
+
+        with patch.object(self.model, "butler") as butler:
+            with self.subTest("No previous elevation: full gain."):
+                gain = await self.model.get_correction_gain(None, elevation)
+                np.testing.assert_array_equal(gain, kp)
+
+            with self.subTest("Elevation change at the lower limit: full gain."):
+                gain = await self.model.get_correction_gain(elevation - limit_min, elevation)
+                np.testing.assert_array_equal(gain, kp)
+
+            with self.subTest("Elevation change between the limits: partial gain."):
+                gain = await self.model.get_correction_gain(elevation + limit_mid, elevation)
+                np.testing.assert_allclose(gain, 0.5 * kp)
+
+            with self.subTest("Elevation change at the upper limit: no correction."):
+                gain = await self.model.get_correction_gain(elevation - limit_max, elevation)
+                np.testing.assert_array_equal(gain, np.zeros(self.model.ofc.ofc_data.ndofs))
+
+            self.assertEqual(butler.mock_calls, [])
 
     def test_generate_wep_configuration(self) -> None:
         wep_configuration = self.model.generate_wep_configuration(

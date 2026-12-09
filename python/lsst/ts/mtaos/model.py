@@ -1369,7 +1369,9 @@ class Model:
         self,
         instrument: str,
     ) -> tuple[str, float]:
-        """Get image information from the butler.
+        """Get image metadata from the butler.
+
+        Only the header of one raw of the visit is read, not the image.
 
         Parameters
         ----------
@@ -1389,18 +1391,19 @@ class Model:
             If the visit id is not found in the butler.
         """
         pair_id = self.extra_id if self.extra_id is not None else self.intra_id
-        refs = self.butler.query_datasets("raw", where=f"visit={pair_id}")
+        ref = self.butler.query_datasets("raw", where=f"visit={pair_id}")[0]
 
-        image = self.butler.get(refs[0])
-        filter_label = image.getFilter().bandLabel
-        elevation = (image.getMetadata().get("ELSTART") + image.getMetadata().get("ELEND")) / 2
+        # Read only the header, not the whole image.
+        metadata = self.butler.get(ref.makeComponentRef("metadata"))
+        elevation = (metadata["ELSTART"] + metadata["ELEND"]) / 2
+        filter_label = ref.dataId["band"]
 
         return filter_label, elevation
 
     async def get_correction_gain(
         self,
         previous_elevation: float | None,
-        camera_name: str,
+        elevation: float,
     ) -> float | np.ndarray:
         """Check if corrections are supposed to be applied.
 
@@ -1408,16 +1411,15 @@ class Model:
         ----------
         previous_elevation : `float` or `None`
             Elevation of the previous image in deg.
+        elevation : `float`
+            Elevation of the image being processed in deg, as returned by
+            `get_image_info`.
 
         Returns
         -------
         gain : `float` or `np.ndarray`
             Gain to apply to the corrections.
         """
-        _, elevation = await self.get_image_info(
-            camera_name,
-        )
-
         elevation_diff = np.abs(elevation - previous_elevation) if previous_elevation is not None else 0.0
         if elevation_diff >= self.elevation_delta_limit_max:
             self.log.warning(
