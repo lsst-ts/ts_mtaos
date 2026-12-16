@@ -1500,10 +1500,7 @@ class MTAOS(salobj.ConfigurableCsc):
                             )
                             continue
 
-                    gain = await self.model.get_correction_gain(
-                        prev_elevation,
-                        self.camera_name,
-                    )
+                    gain = await self.model.get_correction_gain(prev_elevation, elevation)
 
                     prev_elevation = elevation
 
