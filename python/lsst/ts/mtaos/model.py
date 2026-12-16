@@ -1365,16 +1365,8 @@ class Model:
 
         return run_pipetask_cmd
 
-    async def get_image_info(
-        self,
-        instrument: str,
-    ) -> tuple[str, float]:
+    async def get_image_info(self) -> tuple[str, float]:
         """Get image information from the butler.
-
-        Parameters
-        ----------
-        instrument : `str`
-            Name of the instrument.
 
         Returns
         -------
@@ -1414,9 +1406,7 @@ class Model:
         gain : `float` or `np.ndarray`
             Gain to apply to the corrections.
         """
-        _, elevation = await self.get_image_info(
-            camera_name,
-        )
+        _, elevation = await self.get_image_info()
 
         elevation_diff = np.abs(elevation - previous_elevation) if previous_elevation is not None else 0.0
         if elevation_diff >= self.elevation_delta_limit_max:
