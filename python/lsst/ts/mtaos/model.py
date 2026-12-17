@@ -32,7 +32,7 @@ import shutil
 import tempfile
 import time
 from collections.abc import AsyncIterator
-from typing import IO, Any
+from typing import IO, Any, cast
 
 import numpy as np
 import yaml
@@ -359,6 +359,15 @@ class Model:
             self.data_path,
             collections=[self.run_name, "LSSTCam/raw/all"],
             writeable=True,
+        )
+
+        # A Butler instance cannot be used by two threads at the same time.
+        # The butler calls of the OCPS path are submitted to this pool, which
+        # has a single worker on purpose: they run one at a time and outside
+        # of the event loop.
+        self._butler_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="mtaos_butler",
         )
 
         self.camera = LsstCam().getCamera()
@@ -1365,16 +1374,10 @@ class Model:
 
         return run_pipetask_cmd
 
-    async def get_image_info(
-        self,
-        instrument: str,
-    ) -> tuple[str, float]:
-        """Get image information from the butler.
+    async def get_image_info(self) -> tuple[str, float]:
+        """Get image metadata from the butler.
 
-        Parameters
-        ----------
-        instrument : `str`
-            Name of the instrument.
+        Only the header of one raw of the visit is read, not the image.
 
         Returns
         -------
@@ -1389,18 +1392,27 @@ class Model:
             If the visit id is not found in the butler.
         """
         pair_id = self.extra_id if self.extra_id is not None else self.intra_id
-        refs = self.butler.query_datasets("raw", where=f"visit={pair_id}")
+        loop = asyncio.get_running_loop()
 
-        image = self.butler.get(refs[0])
-        filter_label = image.getFilter().bandLabel
-        elevation = (image.getMetadata().get("ELSTART") + image.getMetadata().get("ELEND")) / 2
+        refs = await loop.run_in_executor(
+            self._butler_executor,
+            functools.partial(self.butler.query_datasets, "raw", where=f"visit={pair_id}"),
+        )
+        ref = refs[0]
+
+        # Read only the header, not the whole image.
+        metadata = await loop.run_in_executor(
+            self._butler_executor, self.butler.get, ref.makeComponentRef("metadata")
+        )
+        elevation = (metadata["ELSTART"] + metadata["ELEND"]) / 2
+        filter_label = cast(str, ref.dataId["band"])
 
         return filter_label, elevation
 
     async def get_correction_gain(
         self,
         previous_elevation: float | None,
-        camera_name: str,
+        elevation: float,
     ) -> float | np.ndarray:
         """Check if corrections are supposed to be applied.
 
@@ -1408,16 +1420,15 @@ class Model:
         ----------
         previous_elevation : `float` or `None`
             Elevation of the previous image in deg.
+        elevation : `float`
+            Elevation of the image being processed in deg, as returned by
+            `get_image_info`.
 
         Returns
         -------
         gain : `float` or `np.ndarray`
             Gain to apply to the corrections.
         """
-        _, elevation = await self.get_image_info(
-            camera_name,
-        )
-
         elevation_diff = np.abs(elevation - previous_elevation) if previous_elevation is not None else 0.0
         if elevation_diff >= self.elevation_delta_limit_max:
             self.log.warning(
@@ -1493,13 +1504,18 @@ class Model:
             f"zernike column: {self.zernike_column_pattern}, "
             f"{self.run_name=} {pair_id=}."
         )
+        loop = asyncio.get_running_loop()
         refs = []
         while elapsed_time < timeout:
             try:
-                refs = self.butler.query_datasets(
-                    self.zernike_table_name,
-                    collections=[self.run_name],
-                    where=f"visit in ({pair_id})",
+                refs = await loop.run_in_executor(
+                    self._butler_executor,
+                    functools.partial(
+                        self.butler.query_datasets,
+                        self.zernike_table_name,
+                        collections=[self.run_name],
+                        where=f"visit in ({pair_id})",
+                    ),
                 )
             except EmptyQueryResultError:
                 self.log.debug(f"Collection '{self.run_name}' not found. Waiting {poll_interval}s.")
@@ -1523,6 +1539,37 @@ class Model:
                 f"Rapid Analysis didn't produce the expected number of tables."
             )
 
+        self.log.debug(f"run_name: {self.run_name}, visit_id: {pair_id} yielded: {refs}")
+
+        return await loop.run_in_executor(
+            self._butler_executor, self._read_butler_outputs, refs, n_tables_min
+        )
+
+    def _read_butler_outputs(self, refs: list, n_tables_min: int) -> tuple[list, list]:
+        """Read the zernike tables and the corner offsets of a visit.
+
+        This method blocks while it reads from the butler, so it is run in
+        the butler executor.
+
+        Parameters
+        ----------
+        refs : `list`
+            References to the zernike tables of the visit.
+        n_tables_min : `int`
+            Minimum number of non-empty tables.
+
+        Returns
+        -------
+        `list`
+            List of wavefront errors from the Butler.
+        `list`
+            List of corner sensor offsets computed from donut radii.
+
+        Raises
+        ------
+        NotEnoughWaveFrontDataError
+            If the number of non-empty tables is below ``n_tables_min``.
+        """
         wavefront_errors = []
         for ref in refs:
             table = self.butler.get(
@@ -1544,8 +1591,6 @@ class Model:
                 f"Found {len(wavefront_errors)} non-empty tables "
                 f"out of {len(refs)} total tables after polling."
             )
-
-        self.log.debug(f"run_name: {self.run_name}, visit_id: {pair_id} yielded: {refs}")
 
         corner_offsets = self.get_corner_offsets(refs, self.butler, self.run_name)
         return wavefront_errors, corner_offsets

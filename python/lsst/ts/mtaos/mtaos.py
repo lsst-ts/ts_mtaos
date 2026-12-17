@@ -1395,9 +1395,7 @@ class MTAOS(salobj.ConfigurableCsc):
 
                     self.model.set_visit_ids(intra_id=visit_id, extra_id=None)
 
-                    filter_label, elevation = await self.model.get_image_info(
-                        self.camera_name,
-                    )
+                    filter_label, elevation = await self.model.get_image_info()
 
                     filter_changed = prev_filter is not None and filter_label != prev_filter
 
@@ -1502,10 +1500,7 @@ class MTAOS(salobj.ConfigurableCsc):
                             )
                             continue
 
-                    gain = await self.model.get_correction_gain(
-                        prev_elevation,
-                        self.camera_name,
-                    )
+                    gain = await self.model.get_correction_gain(prev_elevation, elevation)
 
                     prev_elevation = elevation
 

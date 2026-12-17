@@ -1,0 +1,1 @@
+In ``model.py``, removed the unused ``instrument`` parameter of ``Model.get_image_info``.
