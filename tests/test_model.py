@@ -32,9 +32,10 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, Mock, patch
 
+import astropy.units as u
 import numpy as np
 import yaml
-from astropy.table import QTable
+from astropy.table import QTable, Table
 
 from lsst.afw.image import VisitInfo
 from lsst.geom import SpherePoint, degrees
@@ -575,6 +576,61 @@ class TestModel(unittest.IsolatedAsyncioTestCase):
                 np.testing.assert_array_equal(gain, np.zeros(self.model.ofc.ofc_data.ndofs))
 
             self.assertEqual(butler.mock_calls, [])
+
+    def _make_blitz_table(self, radii: dict[str, float], used: bool = True) -> Table:
+        """Build a zernike table as the Blitz writes it: a plain table with
+        the zernikes in nm and the donut radius of each side of focus in the
+        metadata.
+
+        Parameters
+        ----------
+        radii : `dict` [`str`, `float`]
+            Donut radius, in pixels, of the sides of focus (``intra`` and
+            ``extra``) that have donuts.
+        used : `bool`, optional
+            Value of the ``used`` column of the average row. If `False`, the
+            zernikes are NaN, as in the table of a corner without donuts.
+        """
+        noll_indices = [4, 5, 6]
+        columns = [f"Z{j}_deviation" for j in noll_indices]
+        value = 250.0 if used else np.nan
+
+        table = Table({"label": ["average"], "used": [used], **{column: [value] for column in columns}})
+        for column in columns:
+            table[column].unit = u.nm
+        table.meta = {
+            "intra": {"donut_radius": radii["intra"]} if "intra" in radii else {},
+            "extra": {"donut_radius": radii["extra"]} if "extra" in radii else {},
+            "noll_indices": noll_indices,
+            "opd_columns": [],
+            "intrinsic_columns": [],
+            "deviation_columns": columns,
+        }
+        return table
+
+    def test_get_corner_offsets_from_tables(self) -> None:
+        """For the detectors with a table that carries the donut radius, the
+        corner offsets come from the table metadata and nothing is read from
+        the butler. A table without a donut radius gives no offset."""
+        detectors = self.model.EXTRA_DETECTORS
+        refs = [
+            SimpleNamespace(dataId={"instrument": "LSSTCam", "visit": 2026111400047, "detector": detector})
+            for detector in detectors
+        ]
+        tables = {
+            detector: QTable(self._make_blitz_table(radii={"intra": 65.0, "extra": 68.0}))
+            for detector in detectors[:-1]
+        }
+        tables[detectors[-1]] = QTable(self._make_blitz_table(radii={}, used=False))
+        butler = Mock()
+
+        corner_offsets = self.model.get_corner_offsets(refs, butler, self.model.run_name, tables=tables)
+
+        self.assertEqual(butler.mock_calls, [])
+        self.assertEqual(corner_offsets.shape, (3, 3))
+        # The extra-focal donuts are the largest, so the offsets are negative.
+        expected_offset = -self.model.get_offset_from_radius(68.0)
+        np.testing.assert_allclose(corner_offsets[:, 2], expected_offset)
 
     def _make_outputs_butler(self, table: QTable, delay: float = 0.0) -> tuple[Mock, list, dict]:
         """Build a mock butler with the outputs of one visit: a zernike table

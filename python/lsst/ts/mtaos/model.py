@@ -36,6 +36,7 @@ from typing import IO, Any, cast
 
 import numpy as np
 import yaml
+from astropy.table import QTable
 
 from lsst.afw.cameraGeom import FIELD_ANGLE
 from lsst.daf.butler import Butler, EmptyQueryResultError
@@ -1780,11 +1781,34 @@ class Model:
         self.log.warning(f"Missing RADIUS in {label} for {data_id}.")
         return np.nan
 
+    def get_radius_from_table(self, table: QTable, side: str) -> float:
+        """Get the donut radius from the metadata of a zernike table.
+
+        Parameters
+        ----------
+        table : `astropy.table.QTable`
+            Zernike table with the donut radius of each side of focus in
+            its metadata.
+        side : `str`
+            Side of focus, ``intra`` or ``extra``.
+
+        Returns
+        -------
+        radius : `float`
+            The radius of the donut in pixels. If not found or invalid,
+            returns `np.nan`.
+        """
+        r = table.meta.get(side, {}).get("donut_radius")
+        if r is None or r <= 0:
+            return np.nan
+        return r
+
     def get_corner_offsets(
         self,
         refs: list,
         butler: Butler,
         run_name: str,
+        tables: dict[int, QTable] | None = None,
     ) -> np.ndarray:
         """Get the donut radius from the butler.
 
@@ -1796,6 +1820,10 @@ class Model:
             Butler instance to access the data.
         run_name : `str`
             Name of the run to query the data from.
+        tables : `dict` [`int`, `astropy.table.QTable`], optional
+            Zernike tables that carry the donut radius in their metadata
+            (the Blitz tables), by detector. For these detectors the radius
+            is taken from the table and the donut stamps are not read.
 
         Returns
         -------
@@ -1806,57 +1834,75 @@ class Model:
         """
         corner_offsets = []
         for ref in refs:
-            has_intra = butler.exists(
-                "donutStampsIntra",
-                data_id=ref.dataId,
-            )
-            has_extra = butler.exists(
-                "donutStampsExtra",
-                data_id=ref.dataId,
-            )
+            table = None if tables is None else tables.get(ref.dataId["detector"])
 
-            if has_intra and has_extra:
-                donuts_intra = butler.get(
-                    "donutStampsIntra",
-                    dataId=ref.dataId,
-                )
-                donuts_extra = butler.get(
-                    "donutStampsExtra",
-                    dataId=ref.dataId,
-                )
+            if table is not None:
+                intra_radius = self.get_radius_from_table(table, "intra")
+                extra_radius = self.get_radius_from_table(table, "extra")
 
-                intra_radius = self.get_radius(donuts_intra, "donuts_intra", ref.dataId)
-                extra_radius = self.get_radius(donuts_extra, "donuts_extra", ref.dataId)
+                if np.isnan(intra_radius) and np.isnan(extra_radius):
+                    self.log.warning(
+                        f"No donut radius in the zernike table for {ref.dataId}; "
+                        "no corner offset for this detector."
+                    )
+                    continue
 
                 self.log.info(
-                    f"[Paired] Detector {ref.dataId['detector']}: "
+                    f"[Table] Detector {ref.dataId['detector']}: "
                     f"intra={intra_radius:.2f} px, extra={extra_radius:.2f} px"
                 )
             else:
-                if butler.exists(
-                    "donutStamps",
+                has_intra = butler.exists(
+                    "donutStampsIntra",
                     data_id=ref.dataId,
-                ):
-                    self.log.info(
-                        f"Using neural network donuts for {ref.dataId} "
-                        "no radius is reported for this pipeline yet."
+                )
+                has_extra = butler.exists(
+                    "donutStampsExtra",
+                    data_id=ref.dataId,
+                )
+
+                if has_intra and has_extra:
+                    donuts_intra = butler.get(
+                        "donutStampsIntra",
+                        dataId=ref.dataId,
                     )
-                    return np.array([])
-                self.log.warning(
-                    f"Missing intra/extra donuts for {ref.dataId}; using donutStampsCwfs fallback."
-                )
+                    donuts_extra = butler.get(
+                        "donutStampsExtra",
+                        dataId=ref.dataId,
+                    )
 
-                donuts_cwfs = butler.get(
-                    "donutStampsCwfs",
-                    dataId=ref.dataId,
-                )
-                cwfs_radius = self.get_radius(donuts_cwfs, "donutStampsCwfs", ref.dataId)
+                    intra_radius = self.get_radius(donuts_intra, "donuts_intra", ref.dataId)
+                    extra_radius = self.get_radius(donuts_extra, "donuts_extra", ref.dataId)
 
-                # Use same radius in place of both intra/extra
-                intra_radius = cwfs_radius
-                extra_radius = cwfs_radius
+                    self.log.info(
+                        f"[Paired] Detector {ref.dataId['detector']}: "
+                        f"intra={intra_radius:.2f} px, extra={extra_radius:.2f} px"
+                    )
+                else:
+                    if butler.exists(
+                        "donutStamps",
+                        data_id=ref.dataId,
+                    ):
+                        self.log.info(
+                            f"Using neural network donuts for {ref.dataId} "
+                            "no radius is reported for this pipeline yet."
+                        )
+                        return np.array([])
+                    self.log.warning(
+                        f"Missing intra/extra donuts for {ref.dataId}; using donutStampsCwfs fallback."
+                    )
 
-                self.log.info(f"[Cwfs] Detector {ref.dataId['detector']}: radius={cwfs_radius:.2f} px")
+                    donuts_cwfs = butler.get(
+                        "donutStampsCwfs",
+                        dataId=ref.dataId,
+                    )
+                    cwfs_radius = self.get_radius(donuts_cwfs, "donutStampsCwfs", ref.dataId)
+
+                    # Use same radius in place of both intra/extra
+                    intra_radius = cwfs_radius
+                    extra_radius = cwfs_radius
+
+                    self.log.info(f"[Cwfs] Detector {ref.dataId['detector']}: radius={cwfs_radius:.2f} px")
 
             max_radius = np.nanmax([intra_radius, extra_radius])
             detector_offset = self.get_offset_from_radius(max_radius)
