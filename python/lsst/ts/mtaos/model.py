@@ -1572,16 +1572,32 @@ class Model:
             If the number of non-empty tables is below ``n_tables_min``.
         """
         wavefront_errors = []
+        blitz_tables: dict[int, QTable] = dict()
         for ref in refs:
-            table = self.butler.get(
-                self.zernike_table_name,
-                dataId=ref.dataId,
-                collections=[self.run_name],
-            )
+            detector = ref.dataId["detector"]
+            if ref.datasetType.storageClass_name == "ArrowAstropy":
+                # The Blitz tables are written in parquet. The butler returns
+                # them as a plain Table, without the table metadata unless
+                # asked to keep it.
+                table = QTable(
+                    self.butler.get(
+                        self.zernike_table_name,
+                        dataId=ref.dataId,
+                        collections=[self.run_name],
+                        parameters={"strip_astropy_meta_yaml": False},
+                    )
+                )
+                blitz_tables[detector] = table
+            else:
+                table = self.butler.get(
+                    self.zernike_table_name,
+                    dataId=ref.dataId,
+                    collections=[self.run_name],
+                )
 
             n_rows = len(table)
             if n_rows > 0:
-                wavefront_errors.append((ref.dataId["detector"], table))
+                wavefront_errors.append((detector, table))
 
         if len(wavefront_errors) < n_tables_min:
             raise NotEnoughWaveFrontDataError(
@@ -1593,7 +1609,7 @@ class Model:
                 f"out of {len(refs)} total tables after polling."
             )
 
-        corner_offsets = self.get_corner_offsets(refs, self.butler, self.run_name)
+        corner_offsets = self.get_corner_offsets(refs, self.butler, self.run_name, tables=blitz_tables)
         return wavefront_errors, corner_offsets
 
     def _gather_outputs(

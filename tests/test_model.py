@@ -632,16 +632,24 @@ class TestModel(unittest.IsolatedAsyncioTestCase):
         expected_offset = -self.model.get_offset_from_radius(68.0)
         np.testing.assert_allclose(corner_offsets[:, 2], expected_offset)
 
-    def _make_outputs_butler(self, table: QTable, delay: float = 0.0) -> tuple[Mock, list, dict]:
+    def _make_outputs_butler(
+        self,
+        table: Table | dict[int, Table],
+        delay: float = 0.0,
+        storage_class: str = "AstropyQTable",
+    ) -> tuple[Mock, list, dict]:
         """Build a mock butler with the outputs of one visit: a zernike table
         and the intra and extra donut stamps for each corner, plus one raw.
 
         Parameters
         ----------
-        table : `astropy.table.QTable`
-            Table returned for every zernike table.
+        table : `astropy.table.Table` or `dict` [`int`, `astropy.table.Table`]
+            Table returned for every zernike table, or the table of each
+            detector.
         delay : `float`, optional
             Time each butler call takes, in seconds.
+        storage_class : `str`, optional
+            Storage class of the zernike tables.
 
         Returns
         -------
@@ -655,7 +663,10 @@ class TestModel(unittest.IsolatedAsyncioTestCase):
             at the same time (``max_active``).
         """
         refs = [
-            SimpleNamespace(dataId={"instrument": "LSSTCam", "visit": 2026111400047, "detector": detector})
+            SimpleNamespace(
+                dataId={"instrument": "LSSTCam", "visit": 2026111400047, "detector": detector},
+                datasetType=SimpleNamespace(storageClass_name=storage_class),
+            )
             for detector in self.model.EXTRA_DETECTORS
         ]
         raw_ref = self._make_raw_ref(band="r")
@@ -691,7 +702,7 @@ class TestModel(unittest.IsolatedAsyncioTestCase):
         @track
         def get(dataset: str, **kwargs: Any) -> Any:
             if dataset == self.model.zernike_table_name:
-                return table
+                return table[kwargs["dataId"]["detector"]] if isinstance(table, dict) else table
             if dataset == "raw.metadata":
                 return {"ELSTART": 60.0, "ELEND": 62.0}
             return SimpleNamespace(metadata={"RADIUS": radii[dataset]})
@@ -729,6 +740,13 @@ class TestModel(unittest.IsolatedAsyncioTestCase):
                 where="visit in (2026111400047)",
             )
 
+            # The tables are read without parameters.
+            butler.get.assert_any_call(
+                self.model.zernike_table_name,
+                dataId=refs[0].dataId,
+                collections=[self.model.run_name],
+            )
+
             # The same offsets, computed here in the main thread.
             expected_corner_offsets = self.model.get_corner_offsets(refs, butler, self.model.run_name)
 
@@ -746,6 +764,93 @@ class TestModel(unittest.IsolatedAsyncioTestCase):
         # The extra-focal donuts are the largest, so the offsets are negative.
         expected_offset = -self.model.get_offset_from_radius(68.0)
         np.testing.assert_allclose(corner_offsets[:, 2], expected_offset)
+
+    async def test_poll_butler_outputs_blitz_tables(self) -> None:
+        """The Blitz tables are read with their metadata and converted to
+        QTable, and the corner offsets come from the donut radius in the
+        metadata. The donut stamps are not read."""
+        table = self._make_blitz_table(radii={"intra": 65.0, "extra": 68.0})
+        butler, refs, _ = self._make_outputs_butler(table, storage_class="ArrowAstropy")
+
+        with (
+            patch.object(self.model, "butler", butler),
+            patch.object(self.model, "num_expected_tables", 4),
+            patch.object(self.model, "num_expected_tables_min", 4),
+            patch.object(self.model, "intra_id", 2026111400047),
+            patch.object(self.model, "extra_id", None),
+        ):
+            wavefront_errors, corner_offsets = await self.model._poll_butler_outputs(
+                instrument="lsstCam",
+                timeout=SHORT_WAIT_TIME,
+                poll_interval=0.1,
+            )
+
+        # Only the tables are read, with their metadata.
+        butler.exists.assert_not_called()
+        self.assertEqual(butler.get.call_count, len(refs))
+        for ref in refs:
+            butler.get.assert_any_call(
+                self.model.zernike_table_name,
+                dataId=ref.dataId,
+                collections=[self.model.run_name],
+                parameters={"strip_astropy_meta_yaml": False},
+            )
+
+        self.assertEqual([detector for detector, _ in wavefront_errors], self.model.EXTRA_DETECTORS)
+        for _, wavefront_error in wavefront_errors:
+            self.assertIsInstance(wavefront_error, QTable)
+            self.assertEqual(wavefront_error.meta, table.meta)
+
+        # The zernikes, written in nm, are used in um.
+        wavefront_collection = mtaos.WavefrontCollection("deviation_columns", 10)
+        wavefront_collection.append(wavefront_errors, corner_offsets)
+        wavefront_collection.pop()
+        wfe_avg = wavefront_collection.getListOfWavefrontErrorAvgInTakenData()
+        self.assertEqual(list(wfe_avg), self.model.EXTRA_DETECTORS)
+        for zk_indices, zk_values in wfe_avg.values():
+            self.assertEqual(zk_indices, [4, 5, 6])
+            np.testing.assert_allclose(zk_values, 0.25)
+
+        self.assertEqual(corner_offsets.shape, (4, 3))
+        # The extra-focal donuts are the largest, so the offsets are negative.
+        expected_offset = -self.model.get_offset_from_radius(68.0)
+        np.testing.assert_allclose(corner_offsets[:, 2], expected_offset)
+
+    async def test_poll_butler_outputs_blitz_corner_without_donuts(self) -> None:
+        """The Blitz table of a corner without donuts has no donut radius.
+        That corner gives no offset and no wavefront error."""
+        detectors = self.model.EXTRA_DETECTORS
+        tables = {
+            detector: self._make_blitz_table(radii={"intra": 65.0, "extra": 68.0})
+            for detector in detectors[:-1]
+        }
+        tables[detectors[-1]] = self._make_blitz_table(radii={}, used=False)
+        butler, _, _ = self._make_outputs_butler(tables, storage_class="ArrowAstropy")
+
+        with (
+            patch.object(self.model, "butler", butler),
+            patch.object(self.model, "num_expected_tables", 4),
+            patch.object(self.model, "num_expected_tables_min", 4),
+            patch.object(self.model, "intra_id", 2026111400047),
+            patch.object(self.model, "extra_id", None),
+        ):
+            wavefront_errors, corner_offsets = await self.model._poll_butler_outputs(
+                instrument="lsstCam",
+                timeout=SHORT_WAIT_TIME,
+                poll_interval=0.1,
+            )
+
+        butler.exists.assert_not_called()
+
+        self.assertEqual(corner_offsets.shape, (3, 3))
+        expected_offset = -self.model.get_offset_from_radius(68.0)
+        np.testing.assert_allclose(corner_offsets[:, 2], expected_offset)
+
+        wavefront_collection = mtaos.WavefrontCollection("deviation_columns", 10)
+        wavefront_collection.append(wavefront_errors, corner_offsets)
+        wavefront_collection.pop()
+        wfe_avg = wavefront_collection.getListOfWavefrontErrorAvgInTakenData()
+        self.assertEqual(list(wfe_avg), detectors[:-1])
 
     async def test_butler_calls_run_one_at_a_time(self) -> None:
         """Butler calls made at the same time from the event loop run in
