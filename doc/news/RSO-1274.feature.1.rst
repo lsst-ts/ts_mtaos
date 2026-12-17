@@ -1,0 +1,3 @@
+In ``model.py``, added ``Model.get_radius_from_table`` and a ``tables`` argument to ``Model.get_corner_offsets``, with the zernike tables that carry the donut radius in their metadata.
+For these tables the donut radius is taken from the table metadata and the donut stamps are not read, and a corner without donuts gives no corner offset.
+Without the argument, the donut radius is read from the donut stamps as before.

@@ -1,0 +1,2 @@
+In ``model.py``, updated ``Model._read_butler_outputs`` to read the zernike tables that the Blitz writes (``donutBlitzZernikes``, stored in parquet): they are read with their metadata, converted to ``QTable`` and passed to ``Model.get_corner_offsets``.
+The tables that Rapid Analysis writes today are read as before, and the tables to read are still set by ``zernike_table_name`` in the configuration.
